@@ -5,8 +5,7 @@ the numerical experiments reported in Section 4 of:
 
 > Kalimulina, E. Yu. (2026). *Closed-form computable convergence-rate
 > bounds for renewal-type processes with dependent inter-renewal times:
-> a matrix-free alternative to phase-type methods.* Methodology and
-> Computing in Applied Probability (submitted).
+> a matrix-free alternative to phase-type methods.* Submitted.
 
 ## Contents
 
