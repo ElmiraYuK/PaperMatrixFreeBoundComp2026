@@ -1,0 +1,8 @@
+# Python dependencies for the numerical experiments of
+# Kalimulina (2026), "Closed-form computable convergence-rate bounds..."
+# Pinned to versions used for the results reported in the paper.
+
+numpy>=1.26,<2.0
+scipy>=1.11,<1.13
+matplotlib>=3.8,<4.0
+pandas>=2.1,<3.0
