@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the paper and this repository."
+title: "Code and data for: A matrix-free comparison method for convergence-rate bounds in renewal processes with dependent inter-renewal times"
+authors:
+  - family-names: "Kalimulina"
+    given-names: "El'mira Yu."
+    affiliation: "Institute for Information Transmission Problems (Kharkevich Institute) of the Russian Academy of Sciences; Lomonosov Moscow State University"
+version: 2.0.0
+date-released: "2026-08-02"
+license: MIT
+doi: 10.5281/zenodo.19499310

@@ -1,234 +1,163 @@
 """
-Full joint-generator PH approximation for the Markov-modulated mixed model
-of Section 4.2 of the MCAP paper.
+Joint (J, phase) phase-type benchmark for the Markov-modulated mixed
+model of Section 4.2 -- the matrix-analytic competitor to the
+matrix-free bounds C_GL^star and C_GL^MM.
 
-This is the HONEST matrix-analytic competitor to C_GL^MM.
+PH approximation of the conditional law (Section 4.2.5 of the paper):
+for regime j, the delay d_j is replaced by Erlang(n, n/d_j); the
+competing Exp(phi) failure clock is retained; after the Erlang phases
+the process branches to immediate maintenance with probability p_j or
+to an Exp(lambda_j) tail with probability 1 - p_j.  Joint states
+(j, k), j in {1, 2}, k in {0, ..., n}; dimension 2(n + 1); k < n are
+Erlang phases, k = n is the exponential tail.  At each renewal the
+phase resets to 0 and J moves according to P.
 
-State space (per regime j in {1,2}):
-  phases 0, 1, ..., n-1 : Erlang stages of the atom approximation
-                          (each at rate mu_j = n / d_j)
-  phase n               : "post-atom tail" --- exponential at rate lambda_j
-  Plus: at any time, the i.i.d. zeta clock at rate phi can fire.
-
-So per regime we have (n+1) phases. Joint state: (j, k), j in {1,2}, k in {0, ..., n}.
-Total dim: 2*(n+1).
-
-Transition rules:
-  From (j, k) for k < n-1 (Erlang interior):
-    - to (j, k+1) at rate mu_j  (Erlang advancement)
-    - "renewal via zeta" at rate phi: J jumps according to P, age resets to phase 0
-  From (j, n-1) (last Erlang phase):
-    - "atom resolves":
-        with prob p_j: renewal via theta-atom; J jumps according to P, age resets to 0
-        with prob 1-p_j: enter tail, i.e. transition to (j, n) at rate mu_j (deterministic
-                         in transition, randomized via thinning)
-    - "renewal via zeta" at rate phi
-  From (j, n) (post-atom tail):
-    - "renewal via theta-tail" at rate lambda_j
-    - "renewal via zeta" at rate phi
-
-To handle the "with prob p_j vs 1-p_j" branching at phase n-1, we split the
-transition out of (j, n-1) into two parallel deterministic moves:
-  rate mu_j * p_j     -> renewal (back to (J', 0))
-  rate mu_j * (1-p_j) -> (j, n)
-
-Stationary distribution pi on the joint state space satisfies pi Q = 0, sum pi = 1.
-
-Mean forward recurrence time at stationarity:
-  E[W_inf] = sum_(j,k) pi(j,k) * R(j,k)
-where R(j,k) is the mean residual time to next renewal from state (j,k).
-For our PH model:
-  - In Erlang phase k (k=0..n-1) of regime j with rate mu_j:
-      mean time to finish remaining (n-k) Erlang stages = (n-k)/mu_j
-      then with prob p_j: renewal immediately; with prob 1-p_j: enter tail (1/lambda_j additional)
-  - In phase n of regime j: mean residual = 1/lambda_j
-  But this is mean residual to next renewal of theta_i. The actual W_t is residual
-  to next renewal of xi_i = min(zeta, theta), so we need:
-      E[min(Exp(phi), Y)] = (1 - L_Y(phi)) / phi
-  where Y is the residual theta time and L_Y is its Laplace transform.
-
-Author: Elmira Kalimulina, with computational assistance from Claude.
+As stated in the paper, the implementation omits state-preserving
+renewals from the off-diagonal generator entries (a renewal from
+(j, 0) back to (j, 0) is invisible to the CTMC), obtains the
+stationary vector by a dense linear solve, and checks Q 1 = 0 and
+pi Q = 0 numerically.
 """
 
+from __future__ import annotations
+
 import numpy as np
-import pandas as pd
-import time
 from scipy import linalg
 from scipy.sparse import csr_matrix, lil_matrix
-from scipy.sparse.linalg import spsolve
 
-# Model parameters (same as ph_comparison.py)
-PHI = 0.5
-P_TRANS = np.array([[0.7, 0.3],
-                    [0.2, 0.8]])
-PI_J = np.array([0.4, 0.6])
-D = np.array([1.5, 3.0])
-P_ATOM = np.array([0.4, 0.3])
-LAMBDA = np.array([0.8, 0.3])
+from model import D, LAMBDA, P_ATOM, P_TRANS, PHI, PI_J  # noqa: F401
 
-C_GL_MM_PAPER = 9.23
-SUP_EW_MC_PAPER = 1.50
 
-# ---------------------------------------------------------------------------
-# Joint generator construction
-# ---------------------------------------------------------------------------
-
-def state_index(j, k, n):
-    """Map (j in {0,1}, k in {0,...,n}) to a flat index in 0..2*(n+1)-1."""
+def state_index(j: int, k: int, n: int) -> int:
+    """Map (j in {0,1}, k in {0,...,n}) to a flat index in 0..2(n+1)-1."""
     return j * (n + 1) + k
 
-def build_joint_generator(n):
-    """
-    Build the (2*(n+1)) x (2*(n+1)) generator Q for the joint (J, phase) CTMC
-    under the Erlang-n PH approximation of the atom in theta_j.
 
-    Indexing: state (j, k) -> index j*(n+1) + k.
-      k = 0, 1, ..., n-1 : Erlang phases (rate mu_j = n / d_j)
-      k = n              : post-atom exponential tail (rate lambda_j)
+def build_joint_generator(n: int,
+                          p_atom: np.ndarray = P_ATOM,
+                          phi: float = PHI,
+                          d: np.ndarray = D,
+                          lam: np.ndarray = LAMBDA,
+                          p_trans: np.ndarray = P_TRANS,
+                          sparse: bool = True):
     """
-    dim = 2 * (n + 1)
+    Build the 2(n+1) x 2(n+1) generator Q of the joint (J, phase) CTMC.
+
+    State-preserving renewals (target state equal to the source state,
+    which occurs only for the phi-renewal (j,0) -> (j,0)) are omitted
+    from the off-diagonal entries; the diagonal is then minus the
+    off-diagonal row sum, so Q 1 = 0 holds exactly.
+    """
+    m_reg = p_trans.shape[0]
+    dim = m_reg * (n + 1)
     Q = lil_matrix((dim, dim))
 
-    for j in range(2):
-        mu_j = n / D[j]
-        p_j = P_ATOM[j]
-        lam_j = LAMBDA[j]
+    for j in range(m_reg):
+        mu_j = n / float(d[j])
+        p_j = float(p_atom[j])
+        lam_j = float(lam[j])
 
         for k in range(n + 1):
             i = state_index(j, k, n)
 
-            # Renewal via zeta (rate phi): J -> J' according to P, new age = phase 0
-            for jp in range(2):
-                if P_TRANS[j, jp] > 0:
-                    Q[i, state_index(jp, 0, n)] += PHI * P_TRANS[j, jp]
+            # Renewal via the failure clock (rate phi): J -> J' by P, phase 0.
+            for jp in range(m_reg):
+                tgt = state_index(jp, 0, n)
+                if p_trans[j, jp] > 0 and tgt != i:      # omit self-loop
+                    Q[i, tgt] += phi * p_trans[j, jp]
 
             if k < n - 1:
-                # Erlang advancement: (j,k) -> (j,k+1) at rate mu_j
                 Q[i, state_index(j, k + 1, n)] += mu_j
-
             elif k == n - 1:
-                # Last Erlang phase: with prob p_j, atom fires -> renewal
-                #                    with prob 1-p_j, enter tail (j, n)
-                # Total rate out via Erlang completion is mu_j; split by p_j vs 1-p_j
-                # Renewal branch (prob p_j): (j,n-1) -> (J', 0) at rate mu_j * p_j
-                for jp in range(2):
-                    if P_TRANS[j, jp] > 0:
-                        Q[i, state_index(jp, 0, n)] += mu_j * p_j * P_TRANS[j, jp]
-                # Tail branch (prob 1-p_j): (j,n-1) -> (j,n) at rate mu_j * (1-p_j)
-                Q[i, state_index(j, n, n)] += mu_j * (1 - p_j)
+                # Erlang completion: renewal w.p. p_j, tail w.p. 1 - p_j.
+                for jp in range(m_reg):
+                    tgt = state_index(jp, 0, n)
+                    if p_trans[j, jp] > 0 and tgt != i:
+                        Q[i, tgt] += mu_j * p_j * p_trans[j, jp]
+                Q[i, state_index(j, n, n)] += mu_j * (1.0 - p_j)
+            else:  # k == n, post-atom exponential tail
+                for jp in range(m_reg):
+                    tgt = state_index(jp, 0, n)
+                    if p_trans[j, jp] > 0 and tgt != i:
+                        Q[i, tgt] += lam_j * p_trans[j, jp]
 
-            elif k == n:
-                # Post-atom tail: renewal via theta-tail at rate lambda_j
-                for jp in range(2):
-                    if P_TRANS[j, jp] > 0:
-                        Q[i, state_index(jp, 0, n)] += lam_j * P_TRANS[j, jp]
-
-    # Set diagonal: Q[i,i] = -sum of off-diagonal entries in row i
     Q = Q.tocsr()
-    Q_dense = Q.toarray()
-    for i in range(dim):
-        Q_dense[i, i] = -Q_dense[i].sum()
-    return Q_dense
+    diag = -np.asarray(Q.sum(axis=1)).ravel()
+    Q = Q + csr_matrix((diag, (np.arange(dim), np.arange(dim))),
+                       shape=(dim, dim))
+    row_sums = np.asarray(Q.sum(axis=1)).ravel()
+    assert np.max(np.abs(row_sums)) < 1e-12, "generator rows must sum to 0"
+    return Q if sparse else Q.toarray()
 
-def stationary_distribution(Q):
-    """
-    Solve pi Q = 0 with sum pi = 1.
-    Uses the standard trick: replace one column of Q^T with ones and solve.
-    """
-    dim = Q.shape[0]
-    A = Q.T.copy()
-    A[-1, :] = 1.0  # replace last equation with normalisation
+
+def stationary_distribution(Q) -> np.ndarray:
+    """Solve pi Q = 0, sum pi = 1, by a dense linear solve."""
+    Qd = Q.toarray() if hasattr(Q, "toarray") else np.asarray(Q)
+    dim = Qd.shape[0]
+    A = Qd.T.copy()
+    A[-1, :] = 1.0
     b = np.zeros(dim)
     b[-1] = 1.0
     pi = linalg.solve(A, b)
+    resid = np.max(np.abs(pi @ Qd))
+    assert resid < 1e-10, f"pi Q = 0 violated: residual {resid:.2e}"
+    assert np.all(pi > -1e-12)
     return pi
 
-def mean_residual_time(j, k, n):
+
+def mean_residual_time(j: int, k: int, n: int,
+                       p_atom: np.ndarray = P_ATOM,
+                       phi: float = PHI,
+                       d: np.ndarray = D,
+                       lam: np.ndarray = LAMBDA) -> float:
     """
-    Mean residual time to next renewal of xi from state (j, k) under PH approx.
-
-    From state (j, k):
-      remaining Erlang stages: (n - k) if k < n, else 0
-      mean time of remaining Erlang: (n - k) / mu_j
-      after Erlang finishes:
-        with prob p_j: instant renewal
-        with prob (1-p_j): enter tail, mean Exp(lambda_j) time = 1/lambda_j
-      from tail (k = n): mean = 1/lambda_j
-
-    But we want xi-residual = residual time to min(zeta, theta) renewal.
-    By memorylessness of zeta, given current state,
-       residual_xi = min(Exp(phi), residual_theta_from_state).
-    Mean of min: E[min(Exp(phi), Y)] = (1 - L_Y(phi)) / phi
-    where L_Y(s) = E[exp(-sY)] is the Laplace transform of Y.
-
-    For Y = sum of (n-k) Exp(mu_j) + Bernoulli(1-p_j) * Exp(lambda_j):
-      L_Y(s) = (mu_j / (mu_j + s))^(n-k) * (p_j + (1-p_j) * lambda_j / (lambda_j + s))
-    For Y = Exp(lambda_j) (when k = n):
-      L_Y(s) = lambda_j / (lambda_j + s)
+    Mean residual time to the next xi-renewal from state (j, k):
+        E[min(Exp(phi), Y)] = (1 - L_Y(phi)) / phi,
+    where Y is the residual maintenance time from (j, k) and L_Y its
+    Laplace transform (closed form, Section 4.2.5).
     """
-    mu_j = n / D[j]
-    p_j = P_ATOM[j]
-    lam_j = LAMBDA[j]
-
+    mu_j = n / float(d[j])
+    p_j = float(p_atom[j])
+    lam_j = float(lam[j])
     if k < n:
         remaining = n - k
-        L_Y = (mu_j / (mu_j + PHI))**remaining * (p_j + (1 - p_j) * lam_j / (lam_j + PHI))
-    else:  # k == n
-        L_Y = lam_j / (lam_j + PHI)
+        l_y = (mu_j / (mu_j + phi)) ** remaining \
+            * (p_j + (1.0 - p_j) * lam_j / (lam_j + phi))
+    else:
+        l_y = lam_j / (lam_j + phi)
+    return (1.0 - l_y) / phi
 
-    return (1 - L_Y) / PHI
 
-def mean_forward_recurrence(pi, n):
-    """E[W_inf] = sum over states pi(j,k) * mean_residual_time(j,k)."""
-    total = 0.0
-    for j in range(2):
+def residual_vector(n: int,
+                    p_atom: np.ndarray = P_ATOM,
+                    phi: float = PHI,
+                    d: np.ndarray = D,
+                    lam: np.ndarray = LAMBDA,
+                    m_reg: int = 2) -> np.ndarray:
+    """Vector R with E[W_t] = pi_t @ R."""
+    R = np.zeros(m_reg * (n + 1))
+    for j in range(m_reg):
         for k in range(n + 1):
-            i = state_index(j, k, n)
-            total += pi[i] * mean_residual_time(j, k, n)
-    return total
+            R[state_index(j, k, n)] = mean_residual_time(
+                j, k, n, p_atom=p_atom, phi=phi, d=d, lam=lam)
+    return R
 
-# ---------------------------------------------------------------------------
-# Main experiment: full joint-generator PH for various n
-# ---------------------------------------------------------------------------
 
-def run_joint_ph_experiment():
-    print("=" * 76)
-    print("Full joint-generator PH approximation for the MM mixed model")
-    print("=" * 76)
-    print()
-    print(f"{'n':>5}  {'dim':>6}  {'E[W_inf]_PH':>14}  {'build (ms)':>12}  {'solve (ms)':>12}  {'total (ms)':>12}")
-    print("-" * 76)
-
-    n_values = [2, 5, 10, 20, 50, 100, 200]
-    rows = []
-    for n in n_values:
-        t0 = time.perf_counter()
-        Q = build_joint_generator(n)
-        t_build = (time.perf_counter() - t0) * 1000
-
-        t0 = time.perf_counter()
-        pi = stationary_distribution(Q)
-        t_solve = (time.perf_counter() - t0) * 1000
-
-        E_W = mean_forward_recurrence(pi, n)
-        t_total = t_build + t_solve
-
-        rows.append({
-            'n': n,
-            'dim': 2 * (n + 1),
-            'E_W_inf_PH': E_W,
-            'time_build_ms': t_build,
-            'time_solve_ms': t_solve,
-            'time_total_ms': t_total,
-        })
-        print(f"{n:>5}  {2*(n+1):>6}  {E_W:>14.6f}  {t_build:>12.3f}  {t_solve:>12.3f}  {t_total:>12.3f}")
-
-    df = pd.DataFrame(rows)
-    df.to_csv('joint_ph_results.csv', index=False)
-    print()
-    print(f"MC reference (paper):  sup_t E[W_t] ≈ {SUP_EW_MC_PAPER}")
-    print(f"Closed-form C_GL^MM:                  9.2256")
-    return df
-
-if __name__ == '__main__':
-    df = run_joint_ph_experiment()
+def initial_distribution(n: int, mode: str = 'fresh_stationary',
+                         pi_j: np.ndarray = PI_J,
+                         m_reg: int = 2) -> np.ndarray:
+    """
+    Initial law on the joint state space.
+    'fresh_stationary': J ~ pi_j, phase = 0 (fresh start at a renewal).
+    'fresh_uniform':    J ~ uniform, phase = 0 (used in Table 3).
+    """
+    pi_0 = np.zeros(m_reg * (n + 1))
+    if mode == 'fresh_stationary':
+        w = pi_j
+    elif mode == 'fresh_uniform':
+        w = np.full(m_reg, 1.0 / m_reg)
+    else:
+        raise ValueError(mode)
+    for j in range(m_reg):
+        pi_0[state_index(j, 0, n)] = w[j]
+    return pi_0
