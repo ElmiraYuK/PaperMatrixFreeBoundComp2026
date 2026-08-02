@@ -1,0 +1,27 @@
+{
+  "title": "Code and data for: A matrix-free comparison method for convergence-rate bounds in renewal processes with dependent inter-renewal times",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Kalimulina, El'mira Yu.",
+      "affiliation": "Institute for Information Transmission Problems (Kharkevich Institute) of the Russian Academy of Sciences; Lomonosov Moscow State University"
+    }
+  ],
+  "license": "MIT",
+  "version": "2.0.0",
+  "keywords": [
+    "renewal processes",
+    "convergence rates",
+    "Lorden inequality",
+    "coupling",
+    "phase-type approximation",
+    "Markov-modulated models"
+  ],
+  "related_identifiers": [
+    {
+      "relation": "isSupplementTo",
+      "identifier": "arXiv:2501.18329",
+      "resource_type": "publication-article"
+    }
+  ]
+}
